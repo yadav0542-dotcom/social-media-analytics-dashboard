@@ -1,0 +1,98 @@
+﻿
+  backend\src\middleware\auth.ts:21:
+  backend\src\middleware\auth.ts:22:export const verifyRequestToken = verifyToken;
+  backend\src\middleware\auth.ts:23:
+> backend\src\middleware\auth.ts:24:export function authorizeRoles(...roles: Role[]) {
+  backend\src\middleware\auth.ts:25:  return (req: Request, res: Response, next: NextFunction): void => {
+  backend\src\middleware\auth.ts:26:    if (!req.user) { res.status(401).json({ error: 'Authentication required' }); return; }
+  backend\src\middleware\auth.ts:27:    if (!roles.includes(req.user.role)) { res.status(403).json({ error: 'Insufficient permissions' }); return; }
+  backend\src\middleware\auth.ts:28:    next();
+  backend\src\middleware\auth.ts:29:  };
+  backend\src\routes\seedRoutes.ts:1:import { Router } from 'express';
+  backend\src\routes\seedRoutes.ts:2:import { seed } from '../controllers/seedController';
+> backend\src\routes\seedRoutes.ts:3:import { authorizeRoles, verifyRequestToken } from '../middleware/auth';
+  backend\src\routes\seedRoutes.ts:4:
+  backend\src\routes\seedRoutes.ts:5:const router = Router();
+> backend\src\routes\seedRoutes.ts:6:router.post('/', verifyRequestToken, authorizeRoles('ADMIN'), seed);
+  backend\src\routes\seedRoutes.ts:7:export default router;
+  backend\src\services\accountService.ts:1:import { prisma } from '../config/database';
+  backend\src\services\accountService.ts:2:
+  backend\src\services\accountService.ts:3:export async function listAccounts(userId: string) {
+> backend\src\services\accountService.ts:4:  return prisma.socialAccount.findMany({ where: { userId }, include: { _count: { select: { posts: true } } }, orderBy: { connectedAt: 'desc' } });
+  backend\src\services\accountService.ts:5:}
+  backend\src\services\analyticsService.ts:5:
+  backend\src\services\analyticsService.ts:6:export async function getOverview(userId: string, timeframe: TimeframeQuery) {
+  backend\src\services\analyticsService.ts:7:  const accountWhere = { userId, ...(timeframe.platform ? { platform: timeframe.platform } : {}) };
+> backend\src\services\analyticsService.ts:8:  const accounts = await prisma.socialAccount.findMany({ where: accountWhere, select: { id: true } });
+  backend\src\services\analyticsService.ts:9:  const accountIds = accounts.map(({ id }) => id);
+  backend\src\services\analyticsService.ts:10:  const from = timeframe.from;
+  backend\src\services\analyticsService.ts:11:  const to = timeframe.to;
+  backend\src\services\analyticsService.ts:12:  const posts = await prisma.post.findMany({
+> backend\src\services\analyticsService.ts:13:    where: { socialAccountId: { in: accountIds }, publishedAt: { gte: from, lte: to } },
+> backend\src\services\analyticsService.ts:14:    include: { socialAccount: true, metrics: { orderBy: { capturedAt: 'desc' }, take: 1 } },
+  backend\src\services\analyticsService.ts:15:    orderBy: { publishedAt: 'desc' },
+  backend\src\services\analyticsService.ts:16:  });
+> backend\src\services\analyticsService.ts:17:  const latestAudiences = await prisma.audienceMetric.findMany({ where: { socialAccountId: { in: accountIds } }, orderBy: { capturedAt: 'desc' }, distinct: ['socialAccountId'] });
+  backend\src\services\analyticsService.ts:18:  const previousFrom = new Date(from.getTime() - (to.getTime() - from.getTime()));
+> backend\src\services\analyticsService.ts:19:  const previousPosts = await prisma.post.findMany({ where: { socialAccountId: { in: accountIds }, publishedAt: { gte: previousFrom, lt: from } }, include: { metrics: { orderBy: { capturedAt: 'desc' }, take: 1 } } });
+  backend\src\services\analyticsService.ts:20:  const followers = latestAudiences.reduce((sum, item) => sum + item.followers, 0);
+  backend\src\services\analyticsService.ts:21:  const impressions = posts.reduce((sum, post) => sum + (post.metrics[0]?.impressions ?? 0), 0);
+  backend\src\services\analyticsService.ts:22:  const reach = posts.reduce((sum, post) => sum + (post.metrics[0]?.reach ?? 0), 0);
+  backend\src\services\analyticsService.ts:23:  const engagement = posts.reduce((sum, post) => sum + (post.metrics[0]?.likes ?? 0) + (post.metrics[0]?.comments ?? 0) + (post.metrics[0]?.shares ?? 0) + (post.metrics[0]?.saves ?? 0), 0);
+  backend\src\services\analyticsService.ts:24:  const previousImpressions = previousPosts.reduce((sum, post) => sum + (post.metrics[0]?.impressions ?? 0), 0);
+  backend\src\services\analyticsService.ts:26:  const previousEngagement = previousPosts.reduce((sum, post) => sum + (post.metrics[0]?.likes ?? 0) + (post.metrics[0]?.comments ?? 0) + (post.metrics[0]?.shares ?? 0) + (post.metrics[0]?.saves ?? 0), 0);
+  backend\src\services\analyticsService.ts:27:  const engagementRate = calculateEngagementRate({ likes: engagement, comments: 0, shares: 0, saves: 0 }, reach);
+  backend\src\services\analyticsService.ts:28:  const previousEngagementRate = calculateEngagementRate({ likes: previousEngagement, comments: 0, shares: 0, saves: 0 }, previousReach);
+> backend\src\services\analyticsService.ts:29:  const previousAudience = await prisma.audienceMetric.findMany({ where: { socialAccountId: { in: accountIds }, capturedAt: { lt: from, gte: previousFrom } }, orderBy: { capturedAt: 'desc' }, distinct: ['socialAccountId'] });
+  backend\src\services\analyticsService.ts:30:  const previousFollowers = previousAudience.reduce((sum, item) => sum + item.followers, 0);
+  backend\src\services\analyticsService.ts:31:  const byDay = new Map<string, { impressions: number; engagement: number }>();
+  backend\src\services\analyticsService.ts:32:  for (const post of posts) {
+  backend\src\services\analyticsService.ts:33:    const date = post.publishedAt.toISOString().slice(0, 10);
+  backend\src\services\analyticsService.ts:34:    const current = byDay.get(date) ?? { impressions: 0, engagement: 0 };
+  backend\src\services\analyticsService.ts:45:      const metric = post.metrics[0];
+  backend\src\services\analyticsService.ts:46:      const reach = metric?.reach ?? 0;
+  backend\src\services\analyticsService.ts:47:      const rate = calculateEngagementRate({ likes: metric?.likes ?? 0, comments: metric?.comments ?? 0, shares: metric?.shares ?? 0, saves: metric?.saves ?? 0 }, reach);
+> backend\src\services\analyticsService.ts:48:      return { id: post.id, platform: post.socialAccount.platform, platformPostId: post.platformPostId, caption: post.caption, mediaType: post.mediaType, publishedAt: post.publishedAt, permalink: post.permalink, thumbnailUrl: post.thumbnailUrl, metrics: 
+metric, engagementRate: rate, accountName: post.socialAccount.displayName ?? post.socialAccount.username };
+  backend\src\services\analyticsService.ts:49:    }).sort((a, b) => b.engagementRate - a.engagementRate).slice(0, 10),
+  backend\src\services\analyticsService.ts:50:  };
+  backend\src\services\analyticsService.ts:51:}
+  backend\src\services\postService.ts:3:
+  backend\src\services\postService.ts:4:export async function listPosts(userId: string, options: { platform?: PlatformType; limit: number; cursor?: string }) {
+  backend\src\services\postService.ts:5:  const posts = await prisma.post.findMany({
+> backend\src\services\postService.ts:6:    where: { socialAccount: { userId, ...(options.platform ? { platform: options.platform } : {}) } },
+> backend\src\services\postService.ts:7:    include: { socialAccount: true, metrics: { orderBy: { capturedAt: 'desc' }, take: 1 } },
+  backend\src\services\postService.ts:8:    orderBy: { publishedAt: 'desc' }, take: options.limit, ...(options.cursor ? { skip: 1, cursor: { id: options.cursor } } : {}),
+  backend\src\services\postService.ts:9:  });
+  backend\src\services\postService.ts:10:  return posts;
+  backend\src\services\postService.ts:11:}
+  backend\src\services\seedService.ts:4:export async function seedDemoData(prisma: PrismaClient) {
+  backend\src\services\seedService.ts:5:  const passwordHash = await bcrypt.hash('ChangeMe123!', 12);
+  backend\src\services\seedService.ts:6:  const user = await prisma.user.upsert({ where: { email: 'admin@example.com' }, update: {}, create: { name: 'Demo Admin', email: 'admin@example.com', passwordHash, role: Role.ADMIN } });
+> backend\src\services\seedService.ts:7:  const account = await prisma.socialAccount.upsert({ where: { userId_platform_platformUserId: { userId: user.id, platform: PlatformType.SIMULATED, platformUserId: 'demo-channel' } }, update: {}, create: { userId: user.id, platform: PlatformType.SIMULATED, 
+platformUserId: 'demo-channel', username: 'studio_north', displayName: 'Studio North' } });
+  backend\src\services\seedService.ts:8:  for (let index = 0; index < 28; index += 1) {
+  backend\src\services\seedService.ts:9:    const publishedAt = new Date();
+  backend\src\services\seedService.ts:10:    publishedAt.setDate(publishedAt.getDate() - index);
+> backend\src\services\seedService.ts:11:    const post = await prisma.post.upsert({ where: { socialAccountId_platformPostId: { socialAccountId: account.id, platformPostId: `demo-post-${index}` } }, update: {}, create: { socialAccountId: account.id, platformPostId: `demo-post-${index}`, caption: 
+['Behind the scenes from our latest launch.', 'A closer look at the details that matter.', 'The community made this one possible.'][index % 3], mediaType: index % 3 === 0 ? MediaType.REEL : MediaType.IMAGE, publishedAt, permalink: 'https://example.com/demo-post' } });
+  backend\src\services\seedService.ts:12:    await prisma.postMetric.upsert({ where: { postId_capturedAt: { postId: post.id, capturedAt: publishedAt } }, update: {}, create: { postId: post.id, capturedAt: publishedAt, impressions: 12000 + index * 395, reach: 7400 + index * 180, views: 6200 + index 
+* 240, likes: 340 + (27 - index) * 12, comments: 28 + (27 - index), shares: 18 + (27 - index), saves: 31 + (27 - index) * 2 } });
+  backend\src\services\seedService.ts:13:  }
+> backend\src\services\seedService.ts:14:  await prisma.audienceMetric.create({ data: { socialAccountId: account.id, followers: 24800, following: 410 } });
+  backend\src\services\seedService.ts:15:}
+  frontend\src\pages\Settings.tsx:8:export function Settings() {
+  frontend\src\pages\Settings.tsx:9:  const { user } = useAuth();
+  frontend\src\pages\Settings.tsx:10:  const [notice, setNotice] = useState('');
+> frontend\src\pages\Settings.tsx:11:  return <PageWrapper title="Settings" eyebrow="Workspace"><div className="mb-6"><h2 className="font-display text-[25px] font-extrabold text-ink">Workspace settings.</h2><p className="mt-1.5 text-sm text-muted">Manage your profile and connected social 
+channels.</p></div><div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]"><section className="border border-line bg-white p-5"><h3 className="font-display text-sm font-extrabold text-ink">Your profile</h3><div className="mt-5 space-y-4"><label className="block text-xs font-bold 
+text-slate-600">Name<input value={user?.name ?? ''} readOnly className="mt-1.5 h-10 w-full rounded-md border border-line bg-paper px-3 text-sm font-medium text-ink" /></label><label className="block text-xs font-bold text-slate-600">Email<input value={user?.email ?? ''} readOnly className="mt-1.5 
+h-10 w-full rounded-md border border-line bg-paper px-3 text-sm font-medium text-ink" /></label><label className="block text-xs font-bold text-slate-600">Workspace role<div className="mt-2"><Badge tone="blue">{user?.role ?? 'VIEWER'}</Badge></div></label></div></section><section className="border 
+border-line bg-white p-5"><h3 className="font-display text-sm font-extrabold text-ink">Social channels</h3><p className="mt-1 text-xs text-muted">Connections are ready for OAuth provider setup.</p><div className="mt-5 divide-y divide-line"><div className="flex items-center gap-3 py-4"><Instagram 
+size={18} className="text-rose-600" /><div className="flex-1"><div className="text-sm font-semibold text-ink">Instagram</div><div className="mt-0.5 text-xs text-muted">Connect a professional account</div></div><Badge>Not connected</Badge></div><div className="flex items-center gap-3 py-4"><Video 
+size={18} className="text-red-600" /><div className="flex-1"><div className="text-sm font-semibold text-ink">YouTube</div><div className="mt-0.5 text-xs text-muted">Connect a channel</div></div><Badge>Not connected</Badge></div></div><Button variant="outline" className="mt-2" onClick={() => 
+setNotice('OAuth credentials and callback URLs must be configured on the API before connecting channels.')}><Link2 size={15} /> Configure connections</Button>{notice && <p role="status" className="mt-3 text-xs leading-5 text-muted">{notice}</p>}</section></div></PageWrapper>;
+  frontend\src\pages\Settings.tsx:12:}
+
+
+

@@ -1,0 +1,115 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id             String          @id @default(cuid())
+  email          String          @unique
+  name           String
+  passwordHash   String
+  role           Role            @default(VIEWER)
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  socialAccounts SocialAccount[]
+
+  @@index([role])
+}
+
+model SocialAccount {
+  id              String           @id @default(cuid())
+  userId          String
+  platform        PlatformType
+  platformUserId  String
+  username        String
+  displayName     String?
+  avatarUrl       String?
+  accessToken     String?
+  refreshToken    String?
+  tokenExpiresAt  DateTime?
+  connectedAt     DateTime         @default(now())
+  audienceMetrics AudienceMetric[]
+  posts           Post[]
+  user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, platform, platformUserId])
+  @@index([userId, platform])
+}
+
+model Post {
+  id              String        @id @default(cuid())
+  socialAccountId String
+  platformPostId  String
+  permalink       String?
+  caption         String?
+  mediaType       MediaType     @default(OTHER)
+  publishedAt     DateTime
+  thumbnailUrl    String?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  socialAccount   SocialAccount @relation(fields: [socialAccountId], references: [id], onDelete: Cascade)
+  metrics         PostMetric[]
+
+  @@unique([socialAccountId, platformPostId])
+  @@index([socialAccountId, publishedAt(sort: Desc)])
+  @@index([publishedAt(sort: Desc)])
+}
+
+model PostMetric {
+  id          String   @id @default(cuid())
+  postId      String
+  capturedAt  DateTime @default(now())
+  impressions Int      @default(0)
+  reach       Int      @default(0)
+  views       Int      @default(0)
+  likes       Int      @default(0)
+  comments    Int      @default(0)
+  shares      Int      @default(0)
+  saves       Int      @default(0)
+  clicks      Int      @default(0)
+  post        Post     @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  @@unique([postId, capturedAt])
+  @@index([postId, capturedAt(sort: Desc)])
+  @@index([capturedAt])
+}
+
+model AudienceMetric {
+  id              String        @id @default(cuid())
+  socialAccountId String
+  capturedAt      DateTime      @default(now())
+  followers       Int           @default(0)
+  following       Int           @default(0)
+  totalViews      BigInt        @default(0)
+  socialAccount   SocialAccount @relation(fields: [socialAccountId], references: [id], onDelete: Cascade)
+
+  @@unique([socialAccountId, capturedAt])
+  @@index([socialAccountId, capturedAt(sort: Desc)])
+}
+
+enum Role {
+  ADMIN
+  ANALYST
+  VIEWER
+}
+
+enum PlatformType {
+  YOUTUBE
+  INSTAGRAM
+  SIMULATED
+}
+
+enum MediaType {
+  VIDEO
+  IMAGE
+  CAROUSEL
+  REEL
+  SHORT
+  STORY
+  TEXT
+  OTHER
+}

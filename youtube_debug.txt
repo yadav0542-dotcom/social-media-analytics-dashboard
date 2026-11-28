@@ -1,0 +1,73 @@
+===== analyticsService.ts =====
+import { PlatformType, Prisma } from '@prisma/client';
+import { prisma } from '../config/database';
+import type { TimeframeQuery } from '../types';
+import { calculateEngagementRate, calculateGrowthRate, weightedAverage } from '../utils/analytics';
+
+export async function getOverview(userId: string, timeframe: TimeframeQuery) {
+  const accountWhere = { userId, ...(timeframe.platform ? { platform: timeframe.platform } : {}) };
+  const accounts = await prisma.socialAccount.findMany({ where: accountWhere, select: { id: true } });
+  const accountIds = accounts.map(({ id }) => id);
+  const from = timeframe.from;
+  const to = timeframe.to;
+  const posts = await prisma.post.findMany({
+    where: { socialAccountId: { in: accountIds }, publishedAt: { gte: from, lte: to } },
+    include: { socialAccount: true, metrics: { orderBy: { capturedAt: 'desc' }, take: 1 } },
+    orderBy: { publishedAt: 'desc' },
+  });
+  const latestAudiences = await prisma.audienceMetric.findMany({ where: { socialAccountId: { in: accountIds } }, orderBy: { capturedAt: 'desc' }, distinct: ['socialAccountId'] });
+  const previousFrom = new Date(from.getTime() - (to.getTime() - from.getTime()));
+  const previousPosts = await prisma.post.findMany({ where: { socialAccountId: { in: accountIds }, publishedAt: { gte: previousFrom, lt: from } }, include: { metrics: { orderBy: { capturedAt: 'desc' }, take: 1 } } });
+  const followers = latestAudiences.reduce((sum, item) => sum + item.followers, 0);
+  const impressions = posts.reduce((sum, post) => sum + (post.metrics[0]?.impressions ?? 0), 0);
+  const reach = posts.reduce((sum, post) => sum + (post.metrics[0]?.reach ?? 0), 0);
+  const engagement = posts.reduce((sum, post) => sum + (post.metrics[0]?.likes ?? 0) + (post.metrics[0]?.comments ?? 0) + (post.metrics[0]?.shares ?? 0) + (post.metrics[0]?.saves ?? 0), 0);
+  const previousImpressions = previousPosts.reduce((sum, post) => sum + (post.metrics[0]?.impressions ?? 0), 0);
+  const previousReach = previousPosts.reduce((sum, post) => sum + (post.metrics[0]?.reach ?? 0), 0);
+  const previousEngagement = previousPosts.reduce((sum, post) => sum + (post.metrics[0]?.likes ?? 0) + (post.metrics[0]?.comments ?? 0) + (post.metrics[0]?.shares ?? 0) + (post.metrics[0]?.saves ?? 0), 0);
+  const engagementRate = calculateEngagementRate({ likes: engagement, comments: 0, shares: 0, saves: 0 }, reach);
+  const previousEngagementRate = calculateEngagementRate({ likes: previousEngagement, comments: 0, shares: 0, saves: 0 }, previousReach);
+  const previousAudience = await prisma.audienceMetric.findMany({ where: { socialAccountId: { in: accountIds }, capturedAt: { lt: from, gte: previousFrom } }, orderBy: { capturedAt: 'desc' }, distinct: ['socialAccountId'] });
+  const previousFollowers = previousAudience.reduce((sum, item) => sum + item.followers, 0);
+  const byDay = new Map<string, { impressions: number; engagement: number }>();
+  for (const post of posts) {
+    const date = post.publishedAt.toISOString().slice(0, 10);
+    const current = byDay.get(date) ?? { impressions: 0, engagement: 0 };
+    const metric = post.metrics[0];
+    current.impressions += metric?.impressions ?? 0;
+    current.engagement += (metric?.likes ?? 0) + (metric?.comments ?? 0) + (metric?.shares ?? 0) + (metric?.saves ?? 0);
+    byDay.set(date, current);
+  }
+  return {
+    totals: { followers, impressions, engagementRate, posts: posts.length },
+    changes: { followers: calculateGrowthRate(followers, previousFollowers), impressions: calculateGrowthRate(impressions, previousImpressions), engagementRate: calculateGrowthRate(engagementRate, previousEngagementRate), posts: calculateGrowthRate(posts.length, previousPosts.length) },
+    trend: [...byDay.entries()].map(([date, item]) => ({ date, impressions: item.impressions, engagement: item.engagement })),
+    topPosts: posts.map((post) => {
+      const metric = post.metrics[0];
+      const reach = metric?.reach ?? 0;
+      const rate = calculateEngagementRate({ likes: metric?.likes ?? 0, comments: metric?.comments ?? 0, shares: metric?.shares ?? 0, saves: metric?.saves ?? 0 }, reach);
+      return { id: post.id, platform: post.socialAccount.platform, platformPostId: post.platformPostId, caption: post.caption, mediaType: post.mediaType, publishedAt: post.publishedAt, permalink: post.permalink, thumbnailUrl: post.thumbnailUrl, metrics: metric, engagementRate: rate, accountName: post.socialAccount.displayName ?? post.socialAccount.username };
+    }).sort((a, b) => b.engagementRate - a.engagementRate).slice(0, 10),
+  };
+}
+
+===== postService.ts =====
+import { PlatformType } from '@prisma/client';
+import { prisma } from '../config/database';
+
+export async function listPosts(userId: string, options: { platform?: PlatformType; limit: number; cursor?: string }) {
+  const posts = await prisma.post.findMany({
+    where: { socialAccount: { userId, ...(options.platform ? { platform: options.platform } : {}) } },
+    include: { socialAccount: true, metrics: { orderBy: { capturedAt: 'desc' }, take: 1 } },
+    orderBy: { publishedAt: 'desc' }, take: options.limit, ...(options.cursor ? { skip: 1, cursor: { id: options.cursor } } : {}),
+  });
+  return posts;
+}
+
+===== frontend analytics.ts =====
+import { api } from './api';
+import type { Account, AnalyticsOverviewResponse, Platform, Post } from '../types';
+
+export async function getOverview(platform?: Platform): Promise<AnalyticsOverviewResponse> { return (await api.get<AnalyticsOverviewResponse>('/analytics/overview', { params: { ...(platform ? { platform } : {}) } })).data; }
+export async function getAccounts(): Promise<Account[]> { return (await api.get<{ accounts: Account[] }>('/accounts')).data.accounts; }
+export async function getPosts(platform?: Platform): Promise<Post[]> { return (await api.get<{ posts: Post[] }>('/posts', { params: { ...(platform ? { platform } : {}) } })).data.posts; }

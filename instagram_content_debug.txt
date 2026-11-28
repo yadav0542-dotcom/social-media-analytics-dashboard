@@ -1,0 +1,1227 @@
+
+
+========== backend\src\services\instagramOAuthService.ts ==========
+
+
+import jwt from 'jsonwebtoken';
+import { PlatformType } from '@prisma/client';
+import { env } from '../config/env';
+import { prisma } from '../config/database';
+import { encryptToken } from '../utils/tokenEncryption';
+
+const AUTH_URL = 'https://www.instagram.com/oauth/authorize';
+const TOKEN_URL = 'https://api.instagram.com/oauth/access_token';
+const GRAPH_URL = 'https://graph.instagram.com/v25.0';
+
+function getInstagramConfig() {
+  if (
+    !env.INSTAGRAM_CLIENT_ID ||
+    !env.INSTAGRAM_CLIENT_SECRET ||
+    !env.INSTAGRAM_REDIRECT_URI
+  ) {
+    throw new Error('Instagram OAuth credentials are not configured');
+  }
+
+  return {
+    clientId: env.INSTAGRAM_CLIENT_ID,
+    clientSecret: env.INSTAGRAM_CLIENT_SECRET,
+    redirectUri: env.INSTAGRAM_REDIRECT_URI,
+  };
+}
+
+export function createInstagramAuthorizationUrl(userId: string): string {
+  const config = getInstagramConfig();
+
+  const state = jwt.sign(
+    { userId, purpose: 'instagram-oauth' },
+    env.JWT_SECRET,
+    { expiresIn: '10m' },
+  );
+
+  const url = new URL(AUTH_URL);
+  url.searchParams.set('client_id', config.clientId);
+  url.searchParams.set('redirect_uri', config.redirectUri);
+  url.searchParams.set('response_type', 'code');
+  url.searchParams.set(
+    'scope',
+    'instagram_business_basic,instagram_business_manage_insights',
+  );
+  url.searchParams.set('state', state);
+
+  return url.toString();
+}
+
+async function exchangeShortLivedToken(code: string) {
+  const config = getInstagramConfig();
+  const form = new FormData();
+
+  form.set('client_id', config.clientId);
+  form.set('client_secret', config.clientSecret);
+  form.set('grant_type', 'authorization_code');
+  form.set('redirect_uri', config.redirectUri);
+  form.set('code', code);
+
+  const response = await fetch(TOKEN_URL, {
+    method: 'POST',
+    body: form,
+  });
+
+  const data = await response.json() as {
+    access_token?: string;
+    user_id?: number | string;
+    error_message?: string;
+    error?: { message?: string };
+  };
+
+  if (!response.ok || !data.access_token || !data.user_id) {
+    throw new Error(
+      data.error_message ??
+        data.error?.message ??
+        'Instagram authorization-code exchange failed',
+    );
+  }
+
+  return {
+    accessToken: data.access_token,
+    userId: String(data.user_id),
+  };
+}
+
+async function exchangeLongLivedToken(shortLivedToken: string) {
+  const config = getInstagramConfig();
+  const url = new URL(`${GRAPH_URL}/access_token`);
+
+  url.searchParams.set('grant_type', 'ig_exchange_token');
+  url.searchParams.set('client_secret', config.clientSecret);
+  url.searchParams.set('access_token', shortLivedToken);
+
+  const response = await fetch(url);
+  const data = await response.json() as {
+    access_token?: string;
+    expires_in?: number;
+    error?: { message?: string };
+  };
+
+  if (!response.ok || !data.access_token) {
+    throw new Error(
+      data.error?.message ?? 'Instagram long-lived token exchange failed',
+    );
+  }
+
+  return {
+    accessToken: data.access_token,
+    expiresIn: data.expires_in ?? 60 * 24 * 60 * 60,
+  };
+}
+
+export async function completeInstagramConnection(
+  code: string,
+  state: string,
+) {
+  const payload = jwt.verify(state, env.JWT_SECRET) as {
+    userId: string;
+    purpose: string;
+  };
+
+  if (payload.purpose !== 'instagram-oauth' || !payload.userId) {
+    throw new Error('Invalid Instagram OAuth state');
+  }
+
+  const shortToken = await exchangeShortLivedToken(code);
+  const longToken = await exchangeLongLivedToken(shortToken.accessToken);
+
+  const profileUrl = new URL(`${GRAPH_URL}/me`);
+  profileUrl.searchParams.set('fields', 'user_id,username,account_type');
+  profileUrl.searchParams.set('access_token', longToken.accessToken);
+
+  const profileResponse = await fetch(profileUrl);
+  const profile = await profileResponse.json() as {
+    user_id?: string | number;
+    id?: string | number;
+    username?: string;
+    account_type?: string;
+    error?: { message?: string };
+  };
+
+  if (!profileResponse.ok || !(profile.user_id ?? profile.id)) {
+    throw new Error(
+      profile.error?.message ?? 'Unable to retrieve Instagram profile',
+    );
+  }
+
+  const instagramUserId = String(profile.user_id ?? profile.id);
+  const username = profile.username ?? instagramUserId;
+  const expiresAt = new Date(Date.now() + longToken.expiresIn * 1000);
+
+  const account = await prisma.socialAccount.upsert({
+    where: {
+      userId_platform_platformUserId: {
+        userId: payload.userId,
+        platform: PlatformType.INSTAGRAM,
+        platformUserId: instagramUserId,
+      },
+    },
+    update: {
+      username,
+      displayName: username,
+      accessToken: encryptToken(longToken.accessToken),
+      refreshToken: null,
+      tokenExpiresAt: expiresAt,
+    },
+    create: {
+      userId: payload.userId,
+      platform: PlatformType.INSTAGRAM,
+      platformUserId: instagramUserId,
+      username,
+      displayName: username,
+      accessToken: encryptToken(longToken.accessToken),
+      refreshToken: null,
+      tokenExpiresAt: expiresAt,
+    },
+  });
+
+  return {
+    accountId: account.id,
+    username,
+    expiresAt: expiresAt.toISOString(),
+  };
+}
+
+
+========== backend\src\controllers\instagramOAuthController.ts ==========
+
+
+import type { Request, Response } from 'express';
+import { env } from '../config/env';
+import {
+  createInstagramAuthorizationUrl,
+  completeInstagramConnection,
+} from '../services/instagramOAuthService';
+
+export async function startInstagramOAuth(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    if (!req.user?.id) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+
+    const url = createInstagramAuthorizationUrl(req.user.id);
+    res.json({ url });
+  } catch (error) {
+    console.error('Failed to start Instagram OAuth:', error);
+    res.status(500).json({
+      error: 'Unable to start Instagram connection',
+    });
+  }
+}
+
+export async function instagramOAuthCallback(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  const { code, state, error } = req.query;
+
+  if (
+    error ||
+    typeof code !== 'string' ||
+    typeof state !== 'string'
+  ) {
+    res.redirect(`${env.FRONTEND_URL}/settings?instagram=error`);
+    return;
+  }
+
+  try {
+    await completeInstagramConnection(code, state);
+    res.redirect(`${env.FRONTEND_URL}/settings?instagram=connected`);
+  } catch (err) {
+    console.error('Instagram OAuth callback failed:', err);
+    res.redirect(`${env.FRONTEND_URL}/settings?instagram=error`);
+  }
+}
+
+
+========== backend\src\services\youtubeOAuthService.ts ==========
+
+
+import { google } from 'googleapis';
+import jwt from 'jsonwebtoken';
+import { PlatformType, MediaType } from '@prisma/client';
+import { env } from '../config/env';
+import { prisma } from '../config/database';
+import { encryptToken, decryptToken } from '../utils/tokenEncryption';
+import { YouTubeAdapter } from '../adapters/YouTubeAdapter';
+
+function getOAuthClient() {
+  if (
+    !env.GOOGLE_CLIENT_ID ||
+    !env.GOOGLE_CLIENT_SECRET ||
+    !env.GOOGLE_REDIRECT_URI
+  ) {
+    throw new Error('Google OAuth credentials are not configured');
+  }
+
+  return new google.auth.OAuth2(
+    env.GOOGLE_CLIENT_ID,
+    env.GOOGLE_CLIENT_SECRET,
+    env.GOOGLE_REDIRECT_URI,
+  );
+}
+
+export function createYouTubeAuthorizationUrl(userId: string) {
+  const oauth = getOAuthClient();
+
+  const state = jwt.sign(
+    { userId, purpose: 'youtube-oauth' },
+    env.JWT_SECRET,
+    { expiresIn: '10m' },
+  );
+
+  return oauth.generateAuthUrl({
+    access_type: 'offline',
+    prompt: 'consent',
+    scope: [
+      'https://www.googleapis.com/auth/youtube.readonly',
+      'https://www.googleapis.com/auth/yt-analytics.readonly',
+    ],
+    state,
+  });
+}
+
+export async function completeYouTubeConnection(
+  code: string,
+  state: string,
+) {
+  const payload = jwt.verify(state, env.JWT_SECRET) as {
+    userId: string;
+    purpose: string;
+  };
+
+  if (payload.purpose !== 'youtube-oauth' || !payload.userId) {
+    throw new Error('Invalid OAuth state');
+  }
+
+  const oauth = getOAuthClient();
+  const { tokens } = await oauth.getToken(code);
+
+  if (!tokens.access_token) {
+    throw new Error('Google did not return an access token');
+  }
+
+  oauth.setCredentials(tokens);
+
+  const youtube = google.youtube({
+    version: 'v3',
+    auth: oauth,
+  });
+
+  const channelResponse = await youtube.channels.list({
+    part: ['snippet', 'statistics', 'contentDetails'],
+    mine: true,
+  });
+
+  const channel = channelResponse.data.items?.[0];
+
+  if (!channel?.id) {
+    throw new Error(
+      'No YouTube channel was found for this Google account',
+    );
+  }
+
+  const subscriberCount = channel.statistics?.subscriberCount;
+  const channelViews = channel.statistics?.viewCount;
+  const channelVideoCount = channel.statistics?.videoCount;
+
+  console.log('YouTube channel statistics:', {
+    channelId: channel.id,
+    subscriberCount,
+    channelViews,
+    channelVideoCount,
+  });
+
+  const account = await prisma.socialAccount.upsert({
+    where: {
+      userId_platform_platformUserId: {
+        userId: payload.userId,
+        platform: PlatformType.YOUTUBE,
+        platformUserId: channel.id,
+      },
+    },
+    update: {
+      username: channel.snippet?.customUrl ?? channel.id,
+      displayName: channel.snippet?.title ?? 'YouTube channel',
+      avatarUrl: channel.snippet?.thumbnails?.default?.url ?? null,
+      accessToken: encryptToken(tokens.access_token),
+      ...(tokens.refresh_token
+        ? { refreshToken: encryptToken(tokens.refresh_token) }
+        : {}),
+      tokenExpiresAt: tokens.expiry_date
+        ? new Date(tokens.expiry_date)
+        : null,
+    },
+    create: {
+      userId: payload.userId,
+      platform: PlatformType.YOUTUBE,
+      platformUserId: channel.id,
+      username: channel.snippet?.customUrl ?? channel.id,
+      displayName: channel.snippet?.title ?? 'YouTube channel',
+      avatarUrl: channel.snippet?.thumbnails?.default?.url ?? null,
+      accessToken: encryptToken(tokens.access_token),
+      refreshToken: tokens.refresh_token
+        ? encryptToken(tokens.refresh_token)
+        : null,
+      tokenExpiresAt: tokens.expiry_date
+        ? new Date(tokens.expiry_date)
+        : null,
+    },
+  });
+
+  const audienceSnapshot = await prisma.audienceMetric.create({
+    data: {
+      socialAccountId: account.id,
+      followers: Number(subscriberCount ?? 0),
+      following: 0,
+      totalViews: BigInt(channelViews ?? 0),
+    },
+  });
+
+  console.log('Saved YouTube audience snapshot:', {
+    followers: audienceSnapshot.followers,
+    totalViews: audienceSnapshot.totalViews.toString(),
+  });
+
+  const uploadsPlaylistId =
+    channel.contentDetails?.relatedPlaylists?.uploads;
+
+  let importedVideos = 0;
+
+  if (uploadsPlaylistId) {
+    const adapter = new YouTubeAdapter();
+    let pageToken: string | undefined;
+
+    do {
+      const playlist = await youtube.playlistItems.list({
+        part: ['contentDetails'],
+        playlistId: uploadsPlaylistId,
+        maxResults: 50,
+        pageToken,
+      });
+
+      const videoIds = (playlist.data.items ?? [])
+        .map((item) => item.contentDetails?.videoId)
+        .filter((id): id is string => Boolean(id));
+
+      if (videoIds.length > 0) {
+        const videos = await youtube.videos.list({
+          part: ['snippet', 'statistics', 'contentDetails'],
+          id: videoIds,
+        });
+
+        for (const video of videos.data.items ?? []) {
+          if (!video.id) continue;
+
+          const normalized = adapter.normalizePost({
+            id: video.id,
+            snippet: {
+              title: video.snippet?.title ?? undefined,
+              description: video.snippet?.description ?? undefined,
+              publishedAt: video.snippet?.publishedAt ?? undefined,
+              thumbnails: {
+                high: {
+                  url: video.snippet?.thumbnails?.high?.url ?? undefined,
+                },
+                medium: {
+                  url: video.snippet?.thumbnails?.medium?.url ?? undefined,
+                },
+              },
+            },
+            statistics: {
+              viewCount: video.statistics?.viewCount ?? undefined,
+              likeCount: video.statistics?.likeCount ?? undefined,
+              commentCount: video.statistics?.commentCount ?? undefined,
+            },
+          });
+
+          const post = await prisma.post.upsert({
+            where: {
+              socialAccountId_platformPostId: {
+                socialAccountId: account.id,
+                platformPostId: normalized.platformPostId,
+              },
+            },
+            update: {
+              caption: normalized.caption,
+              publishedAt: normalized.publishedAt,
+              permalink: normalized.permalink,
+              thumbnailUrl: normalized.thumbnailUrl,
+              mediaType: MediaType.VIDEO,
+            },
+            create: {
+              socialAccountId: account.id,
+              platformPostId: normalized.platformPostId,
+              caption: normalized.caption,
+              publishedAt: normalized.publishedAt,
+              permalink: normalized.permalink,
+              thumbnailUrl: normalized.thumbnailUrl,
+              mediaType: MediaType.VIDEO,
+            },
+          });
+
+          await prisma.postMetric.create({
+            data: {
+              postId: post.id,
+              ...normalized.metrics,
+            },
+          });
+
+          importedVideos++;
+        }
+      }
+
+      pageToken = playlist.data.nextPageToken ?? undefined;
+    } while (pageToken);
+  }
+
+  console.log('YouTube import completed:', {
+    channelName: account.displayName,
+    importedVideos,
+  });
+
+  return {
+    accountId: account.id,
+    channelName: account.displayName,
+    importedVideos,
+    subscriberCount: subscriberCount ?? null,
+  };
+}
+
+export async function refreshYouTubeAccessToken(accountId: string) {
+  const account = await prisma.socialAccount.findUnique({
+    where: { id: accountId },
+  });
+
+  if (
+    !account ||
+    account.platform !== PlatformType.YOUTUBE ||
+    !account.refreshToken
+  ) {
+    throw new Error('YouTube account or refresh token not found');
+  }
+
+  const oauth = getOAuthClient();
+
+  oauth.setCredentials({
+    refresh_token: decryptToken(account.refreshToken),
+  });
+
+  const { credentials } = await oauth.refreshAccessToken();
+
+  if (!credentials.access_token) {
+    throw new Error('Google token refresh failed');
+  }
+
+  await prisma.socialAccount.update({
+    where: { id: account.id },
+    data: {
+      accessToken: encryptToken(credentials.access_token),
+      tokenExpiresAt: credentials.expiry_date
+        ? new Date(credentials.expiry_date)
+        : null,
+    },
+  });
+
+  return credentials.access_token;
+}
+
+export async function syncYouTubeAccount(userId: string) {
+  const account = await prisma.socialAccount.findFirst({
+    where: {
+      userId,
+      platform: PlatformType.YOUTUBE,
+    },
+  });
+
+  if (!account) {
+    throw new Error('No connected YouTube account found');
+  }
+
+  if (!account.accessToken) {
+    throw new Error('YouTube access token is missing');
+  }
+
+  let accessToken: string;
+
+  const tokenNeedsRefresh =
+    !account.tokenExpiresAt ||
+    account.tokenExpiresAt.getTime() <= Date.now() + 60_000;
+
+  if (tokenNeedsRefresh) {
+    accessToken = await refreshYouTubeAccessToken(account.id);
+  } else {
+    accessToken = decryptToken(account.accessToken);
+  }
+
+  const oauth = getOAuthClient();
+
+  oauth.setCredentials({
+    access_token: accessToken,
+    ...(account.refreshToken
+      ? { refresh_token: decryptToken(account.refreshToken) }
+      : {}),
+    ...(account.tokenExpiresAt
+      ? { expiry_date: account.tokenExpiresAt.getTime() }
+      : {}),
+  });
+
+  const youtube = google.youtube({
+    version: 'v3',
+    auth: oauth,
+  });
+
+  const channelResponse = await youtube.channels.list({
+    part: ['snippet', 'statistics', 'contentDetails'],
+    id: [account.platformUserId],
+  });
+
+  const channel = channelResponse.data.items?.[0];
+
+  if (!channel) {
+    throw new Error('Unable to retrieve the connected YouTube channel');
+  }
+
+  const subscriberCount = channel.statistics?.subscriberCount;
+  const channelViews = channel.statistics?.viewCount;
+
+  await prisma.audienceMetric.create({
+    data: {
+      socialAccountId: account.id,
+      followers: Number(subscriberCount ?? 0),
+      following: 0,
+      totalViews: BigInt(channelViews ?? 0),
+    },
+  });
+
+  const uploadsPlaylistId =
+    channel.contentDetails?.relatedPlaylists?.uploads;
+
+  let importedVideos = 0;
+
+  if (uploadsPlaylistId) {
+    const adapter = new YouTubeAdapter();
+    let pageToken: string | undefined;
+
+    do {
+      const playlist = await youtube.playlistItems.list({
+        part: ['contentDetails'],
+        playlistId: uploadsPlaylistId,
+        maxResults: 50,
+        pageToken,
+      });
+
+      const videoIds = (playlist.data.items ?? [])
+        .map((item) => item.contentDetails?.videoId)
+        .filter((id): id is string => Boolean(id));
+
+      if (videoIds.length > 0) {
+        const videos = await youtube.videos.list({
+          part: ['snippet', 'statistics', 'contentDetails'],
+          id: videoIds,
+        });
+
+        for (const video of videos.data.items ?? []) {
+          if (!video.id) continue;
+
+          const normalized = adapter.normalizePost({
+            id: video.id,
+            snippet: {
+              title: video.snippet?.title ?? undefined,
+              description: video.snippet?.description ?? undefined,
+              publishedAt: video.snippet?.publishedAt ?? undefined,
+              thumbnails: {
+                high: {
+                  url: video.snippet?.thumbnails?.high?.url ?? undefined,
+                },
+                medium: {
+                  url: video.snippet?.thumbnails?.medium?.url ?? undefined,
+                },
+              },
+            },
+            statistics: {
+              viewCount: video.statistics?.viewCount ?? undefined,
+              likeCount: video.statistics?.likeCount ?? undefined,
+              commentCount: video.statistics?.commentCount ?? undefined,
+            },
+          });
+
+          const post = await prisma.post.upsert({
+            where: {
+              socialAccountId_platformPostId: {
+                socialAccountId: account.id,
+                platformPostId: normalized.platformPostId,
+              },
+            },
+            update: {
+              caption: normalized.caption,
+              publishedAt: normalized.publishedAt,
+              permalink: normalized.permalink,
+              thumbnailUrl: normalized.thumbnailUrl,
+              mediaType: MediaType.VIDEO,
+            },
+            create: {
+              socialAccountId: account.id,
+              platformPostId: normalized.platformPostId,
+              caption: normalized.caption,
+              publishedAt: normalized.publishedAt,
+              permalink: normalized.permalink,
+              thumbnailUrl: normalized.thumbnailUrl,
+              mediaType: MediaType.VIDEO,
+            },
+          });
+
+          await prisma.postMetric.create({
+            data: {
+              postId: post.id,
+              ...normalized.metrics,
+            },
+          });
+
+          importedVideos++;
+        }
+      }
+
+      pageToken = playlist.data.nextPageToken ?? undefined;
+    } while (pageToken);
+  }
+
+  return {
+    accountId: account.id,
+    channelName: channel.snippet?.title ?? account.displayName,
+    subscriberCount: subscriberCount ?? null,
+    importedVideos,
+    syncedAt: new Date().toISOString(),
+  };
+}
+
+
+========== backend\src\controllers\youtubeOAuthController.ts ==========
+
+
+import type { Request, Response } from 'express';
+import { env } from '../config/env';
+import {
+  createYouTubeAuthorizationUrl,
+  completeYouTubeConnection,
+} from '../services/youtubeOAuthService';
+
+export async function startYouTubeOAuth(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    if (!req.user?.id) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+
+    const url = await createYouTubeAuthorizationUrl(req.user.id);
+    res.json({ url });
+  } catch (error) {
+    console.error('Failed to start YouTube OAuth:', error);
+    res.status(500).json({ error: 'Unable to start YouTube connection' });
+  }
+}
+
+export async function youtubeOAuthCallback(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  const { code, state, error } = req.query;
+
+  if (error || typeof code !== 'string' || typeof state !== 'string') {
+    res.redirect(`${env.FRONTEND_URL}/settings?youtube=error`);
+    return;
+  }
+
+  try {
+    await completeYouTubeConnection(code, state);
+    res.redirect(`${env.FRONTEND_URL}/settings?youtube=connected`);
+  } catch (err) {
+    console.error('YouTube OAuth callback failed:', err);
+    res.redirect(`${env.FRONTEND_URL}/settings?youtube=error`);
+  }
+}
+
+
+========== backend\src\controllers\youtubeSyncController.ts ==========
+
+
+import type { RequestHandler } from 'express';
+import { syncYouTubeAccount } from '../services/youtubeOAuthService';
+
+export const sync: RequestHandler = async (req, res, next) => {
+  try {
+    if (!req.user?.id) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+
+    const result = await syncYouTubeAccount(req.user.id);
+    res.json({ success: true, ...result });
+  } catch (error) {
+    next(error);
+  }
+};
+
+
+========== backend\src\services\accountService.ts ==========
+
+import { prisma } from '../config/database';
+
+export async function listAccounts(userId: string) {
+  return prisma.socialAccount.findMany({ where: { userId }, include: { _count: { select: { posts: true } } }, orderBy: { connectedAt: 'desc' } });
+}
+
+
+========== backend\src\controllers\accountsController.ts ==========
+
+import type { RequestHandler } from 'express';
+import { listAccounts } from '../services/accountService';
+
+export const list: RequestHandler = async (req, res, next) => {
+  try { res.json({ accounts: await listAccounts(req.user!.id) }); }
+  catch (error) { next(error); }
+};
+
+
+========== backend\src\routes\accountRoutes.ts ==========
+
+
+import { Router } from 'express';
+import { list } from '../controllers/accountsController';
+import { sync } from '../controllers/youtubeSyncController';
+import {
+  startYouTubeOAuth,
+  youtubeOAuthCallback,
+} from '../controllers/youtubeOAuthController';
+import {
+  startInstagramOAuth,
+  instagramOAuthCallback,
+} from  '../controllers/instagramOAuthController';
+import { verifyRequestToken } from '../middleware/auth';
+
+const router = Router();
+
+// OAuth callbacks are public; providers redirect without the app's bearer token.
+router.get('/youtube/callback', youtubeOAuthCallback);
+router.get('/instagram/callback', instagramOAuthCallback);
+
+// All routes below this point require application authentication.
+router.use(verifyRequestToken);
+
+router.get('/', list);
+
+router.post('/youtube/connect', startYouTubeOAuth);
+router.post('/youtube/sync', sync);
+
+router.post('/instagram/connect', startInstagramOAuth);
+
+export default router;
+
+
+========== backend\src\routes\postRoutes.ts ==========
+
+import { Router } from 'express';
+import { list } from '../controllers/postsController';
+import { verifyRequestToken } from '../middleware/auth';
+
+const router = Router();
+router.use(verifyRequestToken);
+router.get('/', list);
+export default router;
+
+
+========== backend\src\controllers\postsController.ts ==========
+
+import type { RequestHandler } from 'express';
+import { PlatformType } from '@prisma/client';
+import { z } from 'zod';
+import { listPosts } from '../services/postService';
+
+const querySchema = z.object({ platform: z.nativeEnum(PlatformType).optional(), limit: z.coerce.number().int().min(1).max(100).default(25), cursor: z.string().optional() });
+export const list: RequestHandler = async (req, res, next) => {
+  try { const query = querySchema.parse(req.query); res.json({ posts: await listPosts(req.user!.id, query) }); }
+  catch (error) { next(error); }
+};
+
+
+========== backend\src\services\postService.ts ==========
+
+import { PlatformType } from '@prisma/client';
+import { prisma } from '../config/database';
+
+export async function listPosts(userId: string, options: { platform?: PlatformType; limit: number; cursor?: string }) {
+  const posts = await prisma.post.findMany({
+    where: { socialAccount: { userId, ...(options.platform ? { platform: options.platform } : {}) } },
+    include: { socialAccount: true, metrics: { orderBy: { capturedAt: 'desc' }, take: 1 } },
+    orderBy: { publishedAt: 'desc' }, take: options.limit, ...(options.cursor ? { skip: 1, cursor: { id: options.cursor } } : {}),
+  });
+  return posts;
+}
+
+
+========== frontend\src\pages\ContentLibrary.tsx ==========
+
+FILE NOT FOUND - locate the equivalent file in the project.
+
+
+========== frontend\src\pages\Settings.tsx ==========
+
+
+import { useCallback, useEffect, useState } from 'react';
+import { Instagram, Video, ExternalLink } from 'lucide-react';
+import { PageWrapper } from '../components/layout/PageWrapper';
+import { Button } from '../components/common/Button';
+import { Badge } from '../components/common/Badge';
+import { useAuth } from '../context/AuthContext';
+import { api } from '../services/api';
+
+type SocialAccount = {
+  id: string;
+  platform: string;
+  username: string;
+};
+
+export function Settings() {
+  const { user } = useAuth();
+
+  const [notice, setNotice] = useState('');
+  const [connecting, setConnecting] = useState(false);
+  const [loadingAccounts, setLoadingAccounts] = useState(true);
+  const [accounts, setAccounts] = useState<SocialAccount[]>([]);
+
+  const loadAccounts = useCallback(async () => {
+    setLoadingAccounts(true);
+
+    try {
+      const response = await api.get<{ accounts: SocialAccount[] }>(
+        '/accounts',
+      );
+
+      setAccounts(response.data.accounts ?? []);
+    } catch (error) {
+      console.error('Failed to load connected accounts:', error);
+      setNotice('Could not load connected accounts. Please refresh the page.');
+    } finally {
+      setLoadingAccounts(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const status = params.get('instagram');
+
+    if (status === 'connected') {
+      setNotice('Instagram connected successfully.');
+    } else if (status === 'error') {
+      setNotice(
+        'Instagram connection failed. Check the backend terminal for details.',
+      );
+    }
+
+    if (status) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+
+    void loadAccounts();
+  }, [loadAccounts]);
+
+  const instagramAccount = accounts.find(
+    (account) => account.platform.toUpperCase() === 'INSTAGRAM',
+  );
+
+  const youtubeAccount = accounts.find(
+    (account) => account.platform.toUpperCase() === 'YOUTUBE',
+  );
+
+  async function connectInstagram() {
+    setConnecting(true);
+    setNotice('');
+
+    try {
+      const response = await api.post<{ url: string }>(
+        '/accounts/instagram/connect',
+      );
+
+      if (!response.data.url) {
+        throw new Error('Instagram authorization URL was not returned.');
+      }
+
+      window.location.assign(response.data.url);
+    } catch (error) {
+      console.error('Instagram connection error:', error);
+      setNotice(
+        'Could not start Instagram login. Check your backend and Meta credentials.',
+      );
+      setConnecting(false);
+    }
+  }
+
+  return (
+    <PageWrapper title="Settings" eyebrow="Workspace">
+      <div className="mb-6">
+        <h2 className="font-display text-[25px] font-extrabold text-ink">
+          Workspace settings.
+        </h2>
+        <p className="mt-1.5 text-sm text-muted">
+          Manage your profile and connected social channels.
+        </p>
+      </div>
+
+      <div className="grid gap-5 lg:grid-cols-2">
+        <section className="border border-line bg-white p-5">
+          <h3 className="font-display text-sm font-extrabold text-ink">
+            Your profile
+          </h3>
+
+          <div className="mt-5 space-y-4">
+            <label className="block text-xs font-bold text-slate-600">
+              Name
+              <input
+                value={user?.name ?? ''}
+                readOnly
+                className="mt-1.5 h-10 w-full rounded-md border border-line bg-paper px-3 text-sm font-medium text-ink"
+              />
+            </label>
+
+            <label className="block text-xs font-bold text-slate-600">
+              Email
+              <input
+                value={user?.email ?? ''}
+                readOnly
+                className="mt-1.5 h-10 w-full rounded-md border border-line bg-paper px-3 text-sm font-medium text-ink"
+              />
+            </label>
+
+            <label className="block text-xs font-bold text-slate-600">
+              Workspace role
+              <div className="mt-2">
+                <Badge tone="blue">{user?.role ?? 'VIEWER'}</Badge>
+              </div>
+            </label>
+          </div>
+        </section>
+
+        <section className="border border-line bg-white p-5">
+          <h3 className="font-display text-sm font-extrabold text-ink">
+            Social channels
+          </h3>
+
+          <p className="mt-1 text-xs text-muted">
+            Connect your professional social accounts.
+          </p>
+
+          <div className="mt-5 divide-y divide-line">
+            <div className="flex flex-wrap items-center gap-3 py-4">
+              <Instagram size={20} className="text-rose-600" />
+
+              <div className="min-w-0 flex-1">
+                <div className="text-sm font-semibold text-ink">
+                  Instagram
+                </div>
+                <div className="mt-0.5 text-xs text-muted">
+                  {instagramAccount
+                    ? `@${instagramAccount.username}`
+                    : 'Connect a professional account'}
+                </div>
+              </div>
+
+              <Badge>
+                {loadingAccounts
+                  ? 'Checking...'
+                  : instagramAccount
+                    ? 'Connected'
+                    : 'Not connected'}
+              </Badge>
+
+              <Button
+                onClick={connectInstagram}
+                disabled={
+                  connecting || loadingAccounts || Boolean(instagramAccount)
+                }
+              >
+                <ExternalLink size={15} />
+                {connecting
+                  ? 'Connecting...'
+                  : instagramAccount
+                    ? 'Connected'
+                    : 'Connect Instagram'}
+              </Button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 py-4">
+              <Video size={20} className="text-red-600" />
+
+              <div className="min-w-0 flex-1">
+                <div className="text-sm font-semibold text-ink">
+                  YouTube
+                </div>
+                <div className="mt-0.5 text-xs text-muted">
+                  {youtubeAccount
+                    ? `@${youtubeAccount.username}`
+                    : 'Connect a channel'}
+                </div>
+              </div>
+
+              <Badge>
+                {loadingAccounts
+                  ? 'Checking...'
+                  : youtubeAccount
+                    ? 'Connected'
+                    : 'Not connected'}
+              </Badge>
+            </div>
+          </div>
+
+          {notice && (
+            <p role="status" className="mt-4 text-sm leading-5 text-muted">
+              {notice}
+            </p>
+          )}
+        </section>
+      </div>
+    </PageWrapper>
+  );
+}
+
+
+========== frontend\src\services\api.ts ==========
+
+import axios from 'axios';
+
+export const api = axios.create({ baseURL: import.meta.env.VITE_API_URL ?? 'http://localhost:4000/api', timeout: 15000, headers: { 'Content-Type': 'application/json' } });
+api.interceptors.request.use((config) => {
+  const token = localStorage.getItem('social_analytics_token');
+  if (token) config.headers.Authorization = `Bearer ${token}`;
+  return config;
+});
+
+
+========== backend\prisma\schema.prisma ==========
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id             String          @id @default(cuid())
+  email          String          @unique
+  name           String
+  passwordHash   String
+  role           Role            @default(VIEWER)
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  socialAccounts SocialAccount[]
+
+  @@index([role])
+}
+
+model SocialAccount {
+  id              String           @id @default(cuid())
+  userId          String
+  platform        PlatformType
+  platformUserId  String
+  username        String
+  displayName     String?
+  avatarUrl       String?
+  accessToken     String?
+  refreshToken    String?
+  tokenExpiresAt  DateTime?
+  connectedAt     DateTime         @default(now())
+  audienceMetrics AudienceMetric[]
+  posts           Post[]
+  user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, platform, platformUserId])
+  @@index([userId, platform])
+}
+
+model Post {
+  id              String        @id @default(cuid())
+  socialAccountId String
+  platformPostId  String
+  permalink       String?
+  caption         String?
+  mediaType       MediaType     @default(OTHER)
+  publishedAt     DateTime
+  thumbnailUrl    String?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  socialAccount   SocialAccount @relation(fields: [socialAccountId], references: [id], onDelete: Cascade)
+  metrics         PostMetric[]
+
+  @@unique([socialAccountId, platformPostId])
+  @@index([socialAccountId, publishedAt(sort: Desc)])
+  @@index([publishedAt(sort: Desc)])
+}
+
+model PostMetric {
+  id          String   @id @default(cuid())
+  postId      String
+  capturedAt  DateTime @default(now())
+  impressions Int      @default(0)
+  reach       Int      @default(0)
+  views       Int      @default(0)
+  likes       Int      @default(0)
+  comments    Int      @default(0)
+  shares      Int      @default(0)
+  saves       Int      @default(0)
+  clicks      Int      @default(0)
+  post        Post     @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  @@unique([postId, capturedAt])
+  @@index([postId, capturedAt(sort: Desc)])
+  @@index([capturedAt])
+}
+
+model AudienceMetric {
+  id              String        @id @default(cuid())
+  socialAccountId String
+  capturedAt      DateTime      @default(now())
+  followers       Int           @default(0)
+  following       Int           @default(0)
+  totalViews      BigInt        @default(0)
+  socialAccount   SocialAccount @relation(fields: [socialAccountId], references: [id], onDelete: Cascade)
+
+  @@unique([socialAccountId, capturedAt])
+  @@index([socialAccountId, capturedAt(sort: Desc)])
+}
+
+enum Role {
+  ADMIN
+  ANALYST
+  VIEWER
+}
+
+enum PlatformType {
+  YOUTUBE
+  INSTAGRAM
+  SIMULATED
+}
+
+enum MediaType {
+  VIDEO
+  IMAGE
+  CAROUSEL
+  REEL
+  SHORT
+  STORY
+  TEXT
+  OTHER
+}
